@@ -24,7 +24,13 @@ const path = require('node:path');
   page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
   // Chrome's "Failed to load resource" line does not say which URL: name it.
-  page.on('response', r => { if (r.status() === 404) errors.push('404: ' + r.url()); });
+  page.on('response', r => {
+    if (r.status() === 404) errors.push('404: ' + r.url());
+    if (r.status() === 401) {
+      const url = new URL(r.url());
+      console.log('401:', url.origin + url.pathname);
+    }
+  });
   let failCount = 0;
   const step = async (name, fn) => {
     try { await fn(); console.log('PASS  ' + name); }
@@ -662,10 +668,17 @@ const path = require('node:path');
       const gs = API.generateStream;
       let sent = '';
       API.generateStream = async t => { sent = t; return JSON.stringify({ title: 'Combo', notes: { summary: 's' }, flashcards: [{ front: 'f', back: 'b' }], quiz: [{ question: 'q', options: ['a', 'b'], correct: 0 }] }); };
-      document.getElementById('paste-input').value = '';
-      document.getElementById('generate-btn').click();
-      await new Promise(r => setTimeout(r, 500));
-      API.generateStream = gs;
+      // Generation also starts an automatic fact-check of the synthetic card and quiz.
+      const chat = API.chat;
+      API.chat = async () => JSON.stringify({ type: 'verify', results: [{ ref: 'c1', verdict: 'ok' }, { ref: 'q1', verdict: 'ok' }] });
+      try {
+        document.getElementById('paste-input').value = '';
+        document.getElementById('generate-btn').click();
+        await new Promise(r => setTimeout(r, 500));
+      } finally {
+        API.generateStream = gs;
+        API.chat = chat;
+      }
       return sent.includes('=== Source 2: B ===') && (App.getStudyData().sources || []).length === 2;
     });
     if (!ok) throw new Error('sources not combined');
