@@ -26,9 +26,35 @@ const VideoLesson = (() => {
     exam: 'Make this version exam-focused: the key definitions, formulas, typical question types, common mistakes and quick tips.',
     short: 'Make this version much shorter: about 2 minutes in total, only 4-5 slides with 2-3 short sentences of narration each.',
     steps: 'Teach it as a step-by-step procedure: number the steps in the slide titles and work one example through them.',
-    story: 'Teach it through a story or an everyday analogy that the whole lesson builds on.'
+    story: 'Teach it through a story or an everyday analogy that the whole lesson builds on.',
+    eli5: 'Explain it like the student is five: tiny everyday words, comparisons with toys, food, games and sports, one small idea per slide and lots of mini examples. ' +
+      'Near the end, connect every idea back to the real terms and formulas of the material, so the student can still answer exam questions with them.',
+    gossip: 'Tell it like juicy office gossip: the concepts, substances, numbers or people are coworkers with drama ("you will NOT believe what Oxygen did next..."), ' +
+      'spilled as the tea slide by slide, playful and dramatic. Every fact, number and formula must stay exactly correct and each idea must still be clearly taught; ' +
+      'keep it school-appropriate (no romance, no insults), and the recap slide states the facts plainly.',
+    history: 'Teach it through its history: who worked it out, when and where, what problem they were trying to solve, which experiment or mistake led to the idea, ' +
+      'and how it grew into what the student learns today. Use only real people, dates and events you are sure of, never invent them; still teach the method and give worked examples.'
   };
-  const PERSP_LABEL = { simple: 'vlPerSimple', examples: 'vlPerExamples', exam: 'vlPerExam', short: 'vlPerShort', steps: 'vlPerSteps', story: 'vlPerStory' };
+  const PERSP_LABEL = { simple: 'vlPerSimple', examples: 'vlPerExamples', exam: 'vlPerExam', short: 'vlPerShort', steps: 'vlPerSteps', story: 'vlPerStory', eli5: 'vlPerEli5', gossip: 'vlPerGossip', history: 'vlPerHistory' };
+  // How new lessons are told by default (chosen on the video page, kept on this device). '' = the standard example-led lesson.
+  const STYLE_KEY = 'flashmind_video_style';
+  const STYLES = ['', 'examples', 'eli5', 'gossip', 'history', 'story', 'steps', 'exam'];
+  function lessonStyle() {
+    try { const v = localStorage.getItem(STYLE_KEY) || ''; return STYLES.includes(v) ? v : ''; } catch (e) { return ''; }
+  }
+  function setLessonStyle(v) {
+    try { localStorage.setItem(STYLE_KEY, STYLES.includes(v) ? v : ''); } catch (e) {}
+  }
+  // How long new lessons are, in minutes (kept on this device). Long lessons are written in parts of about PART_MIN minutes.
+  const LENGTH_KEY = 'flashmind_video_minutes';
+  const LENGTHS = [10, 20, 30];
+  const PART_MIN = 5;
+  function lessonMinutes() {
+    try { const v = parseInt(localStorage.getItem(LENGTH_KEY), 10); return LENGTHS.includes(v) ? v : 10; } catch (e) { return 10; }
+  }
+  function setLessonMinutes(v) {
+    try { localStorage.setItem(LENGTH_KEY, String(LENGTHS.includes(v) ? v : 10)); } catch (e) {}
+  }
   const WPS = 2.6; // spoken words per second at rate 1 (duration estimate)
   let host = null;
   let forData = null;
@@ -38,6 +64,7 @@ const VideoLesson = (() => {
   let playing = false;
   let ended = false;     // reached the end of the last slide
   let busy = false;
+  let busyStep = null;   // { d, t }: AI calls done / total while a long lesson is being written
   let token = 0;
   let timer = 0;
   let progRaf = 0;
@@ -49,11 +76,15 @@ const VideoLesson = (() => {
   let captions = true;
   let silent = false;    // the student chose to continue without a voice
   let voiceWait = false; // a natural-voice clip is downloading
+  let startAt = 0;       // where in the current slide (0..1) the narration started: a seek or resume starts at a caption's sentence
+  let scrub = null;      // { id } while a finger or mouse button is held on the progress bar
   let heardFrac = null; // how much of the current slide's narration the voice has spoken (null = unknown, estimate)
   let checkpoint = null; // { i, picked } while a "Did you get this?" card is open (picked = chosen option or null)
   let noVoice = '';      // language ('tr'/'en') the text needs but the device has no voice for
   let showOrig = false;  // showing the original of a revised slide
-  let panel = null;      // open panel over the player: 'help' | 'version' | 'voice'
+  let panel = null;      // open panel over the player: 'help' | 'version' | 'voice' | 'ask'
+  let pendingAsk = '';   // what the student just asked, shown while the answer is on its way
+  let askThread = null;  // { i, turns: [{ q, a }] }: the conversation about one check question, kept while its card is open
   let panelBusy = false; // an AI request is running for the panel
   let panelErr = '';
   let lastReq = null;    // the request to repeat on "Try again"
@@ -121,6 +152,7 @@ const VideoLesson = (() => {
     const { orig, ...plain } = old;
     const next = { ...rev, orig: orig || plain };
     if (!next.diagram && old.diagram) next.diagram = old.diagram;
+    if (!next.image && old.image) { next.image = old.image; if (old.img) next.img = old.img; }
     stack.push({ id: l.id, i, slide: old });
     l.slides[i] = next;
     return next;
@@ -195,32 +227,109 @@ const VideoLesson = (() => {
   // only as a short reference (see material.js).
   const materialFor = (data, sec) => Material.forStudy(data, sec);
 
-  function prompt(data, topic, focus, style) {
+  // part (optional): { k, n, outline: [{ title, goals }], minutes } — write only part k of a long lesson planned by planPrompt.
+  function prompt(data, topic, focus, style, part) {
     const diagrams = ((data.notes && data.notes.diagrams) || []).map((g, i) => `${i}: ${g.title}`).slice(0, 10);
     const tree = mapTree(data);
     const branches = tree ? (tree.children || []).map(c => c.label).slice(0, 12) : [];
-    return `Write the storyboard of a short narrated video lesson (6-10 slides) that teaches ${topic ? `"${topic}"` : 'the main ideas of this study material'} to a student revising for an exam. ` +
-      Material.SUBJECT_RULE +
-      'Slide 1 is a title slide with a hook; then build the idea step by step with a concrete example; the last slide recaps the 3 key takeaways. ' +
+    const what = topic ? `"${topic}"` : 'the main ideas of this study material';
+    const first = part && part.k === 0, last = part && part.k === part.n - 1;
+    const scope = !part
+      ? `Write the storyboard of a narrated video lesson (10-16 slides, about 6-10 minutes) that teaches ${what} to a student revising for an exam. `
+      : `Write PART ${part.k + 1} of ${part.n} of a long narrated video lesson (about ${part.minutes} minutes in total) that teaches ${what} to a student revising for an exam. ` +
+        `The whole lesson is planned like this: ${part.outline.map((o, j) => `${j + 1}. ${o.title} (${o.goals.join('; ')})`).join(' | ')}. ` +
+        `This part covers ONLY part ${part.k + 1}: "${part.outline[part.k].title}". Do not teach what the other parts cover, but you may refer back to earlier parts. ` +
+        'This part has 9-12 slides and about 5 minutes of narration (700-850 words in total). ';
+    const shape = !part
+      ? 'Slide 1 is a title slide with a hook; then build the idea step by step: explain each idea, show a worked example with the numbers, point out the typical mistake, and connect it to everyday life where it fits; the last slide recaps the 3-4 key takeaways. '
+      : (first ? 'Slide 1 is the title slide of the whole lesson with a hook, then this part begins. ' : 'No title slide and no welcome: the first slide opens with one sentence that bridges from the previous part, then teaches. ') +
+        'Build the idea step by step: explain each idea, show worked examples with the numbers, point out the typical mistakes, and connect it to everyday life where it fits. ' +
+        (last ? 'The last slide recaps the 4-6 key takeaways of the WHOLE lesson. ' : 'The last slide sums up this part in 2-3 points (not a recap of the whole lesson). ');
+    return scope + Material.SUBJECT_RULE + shape +
+      'Examples carry the lesson: every new idea gets at least one concrete example (real numbers, real substances, real situations the student knows), at least half of the slides are built around an example, ' +
+      'and a worked example says each step out loud and why it is done. Prefer examples like the ones in the material and in exam questions. ' +
       'Each slide: "title" (max 8 words), "bullets": 1-3 short points (max 12 words each; may be empty on the title slide), optional "formula": one key formula in LaTeX without $ delimiters, ' +
       'optional "diagram" to show an existing picture: ' + (diagrams.length ? `{"kind":"notes","index":N} for one of these notes diagrams [${diagrams.join('; ')}], or ` : '') +
       (branches.length ? `{"kind":"map","label":"..."} for one of these mind-map branches [${branches.join('; ')}]. ` : 'none available. ') +
-      '"narration": what the teacher says over the slide, spoken like a teacher talking to the student: 2-4 short natural sentences (30-70 words), formulas and symbols said in words (e.g. "x kare", "a bölü b" or "x squared", "a over b"), no markdown, no LaTeX, no symbols. ' +
-      'On 2-4 slides in the middle of the lesson (never the first or the last) add "check": the quick question a teacher asks to see whether the student got THAT slide: ' +
+      'optional "image": a real photo or drawing of the ONE concrete thing this slide is about (a substance, object, apparatus, organism, place, building, person or event you can see), ' +
+      '{"wiki":"the exact title of the English Wikipedia article about exactly that thing, e.g. Carbon dioxide, Erlenmeyer flask, Mitochondrion, Marie Curie","alt":"what the picture shows, in the language of the material"}. ' +
+      'The article must be about that very thing, not a broader subject (not "Chemistry", not "Mole (unit)" for a calculation). ' +
+      'Add an image on at most one slide in three, and NEVER on slides about calculations, formulas, definitions, rules, numbers, steps or exam tips, nor on slides with a "diagram". If unsure, leave it out. ' +
+      '"narration": what the teacher says over the slide, spoken like a teacher talking to the student: 3-6 short natural sentences (50-110 words), explaining why and not only what, formulas and symbols said in words (e.g. "x kare", "a bölü b" or "x squared", "a over b"), no markdown, no LaTeX, no symbols. ' +
+      (part ? 'On 1-2 slides of this part (never its first or last slide) add "check":' : 'On 2-4 slides in the middle of the lesson (never the first or the last) add "check":') + ' the quick question a teacher asks to see whether the student got THAT slide: ' +
       '{"q":"one clear question","options":["...","...","..."],"correct":0,"why":"one short sentence that explains the right answer"} with 3 options, exactly one correct, plausible wrong ones, and the correct option in varying positions. ' +
-      'Write everything in the same language as the material (if it is Turkish, write natural spoken Turkish). At most 10 slides. ' + (focus ? `Focus especially on: ${focus}. ` : '') +
+      'Write everything in the same language as the material (if it is Turkish, write natural spoken Turkish). ' + (part ? 'At most 12 slides. ' : 'At most 16 slides. ') + (focus ? `Focus especially on: ${focus}. ` : '') +
       (style ? `${style} (this overrides the slide count above). ` : '') +
-      'Return ONLY JSON, no other text: {"title":"lesson title","slides":[{"title":"...","bullets":["..."],"formula":"E = mc^2","narration":"..."}]}';
+      'Return ONLY JSON, no other text: {"title":"lesson title","slides":[{"title":"...","bullets":["..."],"formula":"E = mc^2","image":{"wiki":"...","alt":"..."},"narration":"..."}]}';
   }
 
   // Written from the notes, with "did you get this?" questions (lessons made before this carry no v or v 1).
-  const LESSON_V = 2;
+  const LESSON_V = 3; // 3: longer lessons with real pictures
 
   // One new lesson for `sec` (or the whole set) of ANY deck's data; no screen involved. Throws on a bad answer.
-  async function write(data, sec, focus) {
-    const raw = await API.chat(prompt(data, sec ? sec.title : '', focus), materialFor(data, sec));
-    const obj = Parser.safeParseJSON(raw);
-    const l = SimSpec.sanitizeLesson({ ...(obj || {}), id: undefined, topic: sec ? sec.title : data.title, createdAt: Date.now(), v: LESSON_V });
+  // The plan of a long lesson: its title and `n` parts of about PART_MIN minutes, each with what it teaches.
+  function planPrompt(topic, focus, style, n, minutes) {
+    return `Plan a long narrated video lesson of about ${minutes} minutes that teaches ${topic ? `"${topic}"` : 'the main ideas of this study material'} to a student revising for an exam. ` +
+      Material.SUBJECT_RULE +
+      `Split it into exactly ${n} parts of about ${PART_MIN} minutes each that build on each other, from the basics up to exam-level questions; ` +
+      'together they cover the whole topic without repeating each other. Each part has a short title and 2-4 goals: what it explains and which worked examples it shows. ' +
+      'Write in the same language as the material. ' + (focus ? `Focus especially on: ${focus}. ` : '') + (style ? `The lesson will be told like this: ${style} ` : '') +
+      'Return ONLY JSON, no other text: {"title":"lesson title","parts":[{"title":"...","goals":["...","..."]}]}';
+  }
+
+  // One AI call whose JSON must pass `accept`; an unusable answer or a dropped request gets one more try.
+  async function chatJson(question, context, accept) {
+    let last = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const out = accept(Parser.safeParseJSON(await API.chat(question, context)));
+        if (out) return out;
+        last = new Error(i18n.t('vlInvalid'));
+      } catch (err) {
+        last = err; // the raw error: callers (refresh.js) recognise rate limits by its message
+        if (/429|rate limit|too many/i.test(String(err && err.message))) break; // the limit will not lift in a second
+      }
+    }
+    throw last;
+  }
+
+  // Write a new lesson in the chosen style and length. onStep(done, total) before each AI call of a long lesson.
+  // `single`: one AI call, a standard-length lesson (used when many lessons are rewritten at once).
+  async function write(data, sec, focus, onStep, single) {
+    const key = lessonStyle(), style = key ? PERSP_PROMPT[key] : '';
+    const minutes = lessonMinutes(), n = Math.max(1, Math.round(minutes / PART_MIN));
+    const topic = sec ? sec.title : '';
+    const material = materialFor(data, sec);
+    const meta = { id: undefined, topic: sec ? sec.title : data.title, createdAt: Date.now(), v: LESSON_V, ...(key ? { label: i18n.t(PERSP_LABEL[key]).slice(0, 60) } : {}) };
+    if (single) {
+      const one = await chatJson(prompt(data, topic, focus, style), material, o => o && Array.isArray(o.slides) ? o : null);
+      const l1 = SimSpec.sanitizeLesson({ ...one, ...meta });
+      if (!l1) throw new Error(i18n.t('vlInvalid'));
+      return l1;
+    }
+    if (onStep) onStep(0, n + 1);
+    const plan = await chatJson(planPrompt(topic, focus, style, n, minutes), material, o => {
+      // The AI wrote the lesson itself instead of a plan: use it rather than fail.
+      if (o && !Array.isArray(o.parts) && Array.isArray(o.slides) && o.slides.length >= 2) return { whole: o };
+      const parts = o && Array.isArray(o.parts) ? o.parts.filter(x => x && typeof x.title === 'string' && x.title.trim()).map(x => ({
+        title: x.title.trim().slice(0, 120), goals: (Array.isArray(x.goals) ? x.goals : []).filter(g => typeof g === 'string').map(g => g.slice(0, 200)).slice(0, 4)
+      })) : [];
+      return parts.length ? { title: typeof o.title === 'string' ? o.title : '', parts: parts.slice(0, n) } : null;
+    });
+    if (plan.whole) {
+      const lw = SimSpec.sanitizeLesson({ ...plan.whole, ...meta });
+      if (!lw) throw new Error(i18n.t('vlInvalid'));
+      return lw;
+    }
+    const slides = [];
+    for (let k = 0; k < plan.parts.length; k++) {
+      if (onStep) onStep(k + 1, plan.parts.length + 1);
+      const part = await chatJson(prompt(data, topic, focus, style, { k, n: plan.parts.length, outline: plan.parts, minutes }), material,
+        o => o && Array.isArray(o.slides) && o.slides.filter(x => x && typeof x === 'object').length >= 2 ? o.slides.filter(x => x && typeof x === 'object').slice(0, 14) : null);
+      if (plan.parts.length > 1) part[0] = { ...part[0], chapter: plan.parts[k].title };
+      slides.push(...part);
+    }
+    const l = SimSpec.sanitizeLesson({ title: plan.title || (slides[0] && slides[0].title), slides, ...meta });
     if (!l) throw new Error(i18n.t('vlInvalid'));
     return l;
   }
@@ -231,11 +340,12 @@ const VideoLesson = (() => {
   // Nothing is replaced unless every new lesson was written. onStep(topic) before each AI call.
   async function refreshOld(data, onStep) {
     const old = outdatedLessons(data);
+    await remember(old, '', data.title); // the replaced lessons stay in the history
     const topics = [...new Set(old.map(l => l.topic))];
     const made = [];
     for (const topic of topics) {
       if (onStep) onStep(topic);
-      made.push(await write(data, (data.notes.sections || []).find(s => s.title === topic), ''));
+      made.push(await write(data, (data.notes.sections || []).find(s => s.title === topic), '', null, true));
     }
     const list = (data.lessons || []).filter(l => !old.includes(l));
     made.forEach(l => {
@@ -246,6 +356,7 @@ const VideoLesson = (() => {
       list.push(l);
     });
     data.lessons = list;
+    await remember(made, '', data.title);
     return { replaced: old.length, made: made.length };
   }
 
@@ -254,9 +365,10 @@ const VideoLesson = (() => {
     if (!data || busy) return;
     const sec = Number.isInteger(topicIdx) ? (data.notes.sections || [])[topicIdx] : null;
     busy = true;
+    busyStep = null;
     refresh();
     try {
-      const l = await write(data, sec, focus);
+      const l = await write(data, sec, focus, (d, t) => { busyStep = { d, t }; refresh(); });
       if (App.getStudyData() !== data) return;
       save(data, l);
       App.showToast(i18n.t('vlReady'), 'success');
@@ -264,11 +376,106 @@ const VideoLesson = (() => {
       App.showToast(i18n.t('vlFailed') + ' ' + err.message, 'error');
     } finally {
       busy = false;
+      busyStep = null;
       refresh();
     }
   }
 
-  function save(data, l) {
+  // ----- History: every lesson ever made, on this device (IndexedDB: localStorage is kept for the sets) -----
+  const HIST_DB = 'flashmind-lesson-history', HIST_STORE = 'lessons', HIST_SEEDED = 'flashmind_lesson_history_seeded';
+  let histOpen = false;   // the history list is showing on the video page
+  let histRows = null;    // loaded records, newest first
+  function histDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') { reject(new Error('no IndexedDB')); return; }
+      const r = indexedDB.open(HIST_DB, 1);
+      r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains(HIST_STORE)) r.result.createObjectStore(HIST_STORE, { keyPath: 'hid' }); };
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+  }
+  async function histTx(mode, fn) {
+    const db = await histDb();
+    return new Promise((resolve, reject) => {
+      const t = db.transaction(HIST_STORE, mode);
+      const out = fn(t.objectStore(HIST_STORE));
+      t.oncomplete = () => { db.close(); resolve(out && 'result' in out ? out.result : undefined); };
+      t.onerror = t.onabort = () => { db.close(); reject(t.error); };
+    });
+  }
+  // One record per lesson: which set it was made in, a summary for the list, and the whole lesson to play again.
+  function histRecord(l, deckId, deckTitle) {
+    const plain = JSON.parse(JSON.stringify(l));
+    return {
+      hid: (deckId || 't:' + (deckTitle || '')) + '|' + (l.createdAt || 0) + '|' + l.id + '|' + String(l.title || '').slice(0, 40),
+      at: l.createdAt || Date.now(), deckId: deckId || '', deckTitle: deckTitle || '', title: l.title || '', label: l.label || '',
+      slides: l.slides.length, secs: Math.round(l.slides.reduce((a, x) => a + duration(x), 0)), lesson: plain
+    };
+  }
+  function remember(lessons, deckId, deckTitle) {
+    if (!lessons || !lessons.length) return Promise.resolve();
+    return histTx('readwrite', st => { lessons.forEach(l => { try { st.put(histRecord(l, deckId, deckTitle)); } catch (e) {} }); })
+      .then(() => { histRows = null; })
+      .catch(() => { /* no IndexedDB (private window): the lesson itself is still saved in the set */ });
+  }
+  // The first time: put the lessons already in every saved set into the history.
+  async function seedHistory() {
+    try { if (localStorage.getItem(HIST_SEEDED)) return; } catch (e) { return; }
+    const decks = typeof Decks !== 'undefined' ? Decks.list() : [];
+    for (const d of decks) await remember((d.data && d.data.lessons) || [], d.id, (d.data && d.data.title) || d.title || '');
+    try { localStorage.setItem(HIST_SEEDED, '1'); } catch (e) {}
+  }
+  async function loadHistory() {
+    await seedHistory();
+    try { histRows = ((await histTx('readonly', st => st.getAll())) || []).sort((a, b) => b.at - a.at); } catch (e) { histRows = []; histRows.failed = true; }
+    if (histOpen) refresh();
+  }
+
+  function historyHtml() {
+    const T = i18n.t;
+    if (!histRows) return `<div class="vl-history"><p class="vl-note">${T('vlHistLoading')}</p></div>`;
+    const fmt = t => { try { return new Date(t).toLocaleString(i18n.getLang() === 'tr' ? 'tr-TR' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }); } catch (e) { return ''; } };
+    const rows = histRows.map(r => `<li class="vl-hist-row">
+        <button class="vl-hist-open" data-vl-hist-play="${esc(r.hid)}">
+          <strong>${esc(r.title)}</strong>
+          <span>${esc(r.deckTitle || '—')} · ${esc(fmt(r.at))}</span>
+          <span>${r.label ? esc(r.label) + ' · ' : ''}${T('vlSlides', { n: r.slides })} · ~${Math.max(1, Math.round(r.secs / 60))} ${T('vlMin')}</span>
+        </button>
+        <button class="btn-icon" data-vl-hist-del="${esc(r.hid)}" aria-label="${esc(T('vlHistDelete'))}" title="${esc(T('vlHistDelete'))}">&#128465;</button>
+      </li>`).join('');
+    return `<div class="vl-history">
+      <div class="vl-history-head"><strong>&#128337; ${T('vlHistTitle', { n: histRows.length })}</strong><button class="btn-ghost" data-vl-act="hist-close">${T('vlClose')}</button></div>
+      <p class="vl-note">${T(histRows.failed ? 'vlHistUnavailable' : 'vlHistNote')}</p>
+      ${rows ? `<ol class="vl-hist-list">${rows}</ol>` : `<p class="vl-note">${T('vlHistEmpty')}</p>`}
+    </div>`;
+  }
+
+  // Play a lesson from the history: the one in this set if it is still there, otherwise a copy is put back into this set.
+  function playFromHistory(hid) {
+    const data = App.getStudyData();
+    const r = (histRows || []).find(x => x.hid === hid);
+    if (!data || !r) return;
+    const same = (data.lessons || []).find(l => l.createdAt === r.lesson.createdAt && l.title === r.lesson.title);
+    histOpen = false;
+    stop();
+    resetUi();
+    if (same) { lessonId = same.id; mode = 'player'; index = 0; refresh(); return; }
+    const l = SimSpec.sanitizeLesson({ ...r.lesson, id: undefined });
+    if (!l) { App.showToast(i18n.t('vlInvalid'), 'error'); return; }
+    save(data, l, true);
+    App.showToast(i18n.t('vlHistRestored'), 'success');
+    refresh();
+  }
+
+  async function deleteFromHistory(hid) {
+    try { await histTx('readwrite', st => { st.delete(hid); }); } catch (e) {}
+    if (histRows) histRows = histRows.filter(x => x.hid !== hid);
+    refresh();
+  }
+
+  // `restored`: put back from the history (already in it).
+  function save(data, l, restored) {
+    if (!restored) remember([l], App.getActiveDeckId ? App.getActiveDeckId() : '', data.title);
     const list = data.lessons || [];
     const ids = new Set(list.map(x => x.id));
     let k = list.length + 1;
@@ -327,10 +534,13 @@ const VideoLesson = (() => {
     const near = (k, name) => l.slides[k] ? `${name}: ${slide(l.slides[k].orig || l.slides[k])}\n` : '';
     const question = 'A student watching a narrated video lesson did not understand ONE slide. Rewrite only that slide so the student understands it. ' +
       (choice ? FIX_PROMPT[choice] + ' ' : '') + (text ? `The student says what is unclear: "${text}". ` : '') +
+      'If the student\'s words are about the check question after the slide (it may use a different example), never call it off-topic: make the slide teach what is needed to answer it. ' +
       'Keep it correct and about the same topic. "title" max 8 words, "bullets": 1-3 short points (may be empty), optional "formula": LaTeX without $ delimiters, ' +
       '"narration": spoken like a teacher talking to the student: 2-5 short natural sentences (40-90 words), formulas and symbols said in words, no markdown, no LaTeX. ' +
       'Write it in the same language as the lesson. Return ONLY JSON, no other text: {"title":"...","bullets":["..."],"formula":"","narration":"..."}';
+    const chk = l.slides[index].check;
     const context = `Lesson: ${l.title}\n${near(index - 1, 'Previous slide')}Slide to rewrite: ${slide(l.slides[index].orig || l.slides[index])}\n${near(index + 1, 'Next slide')}\n` +
+      (chk ? `Check question asked after this slide: ${JSON.stringify({ q: chk.q, options: chk.options, correct: chk.options[chk.correct] })}\n` : '') +
       `Study material:\n${materialFor(data, (data.notes.sections || []).find(s => s.title === l.topic))}`.slice(0, 12000);
     try {
       const rev = await askJson(question, context, obj => SimSpec.sanitizeSlide(obj), my);
@@ -348,6 +558,67 @@ const VideoLesson = (() => {
       play();
     } catch (err) {
       failPanel(my, err);
+    }
+  }
+
+  // "I have a question" about the check question itself: the tutor answers in the panel and the question card stays open.
+  async function answerCheckQuestion(text) {
+    const data = App.getStudyData(), l = lesson();
+    const at = checkpoint;
+    if (!data || !l || !at || panelBusy) return;
+    const c = view(l, at.i).check;
+    if (!c) return;
+    const my = ++reqToken;
+    lastReq = { kind: 'ask', choice: 'question', text };
+    if (!askThread || askThread.i !== at.i) askThread = { i: at.i, turns: [] };
+    const thread = askThread;
+    const earlier = thread.turns.slice(-6);
+    panelBusy = true;
+    panelErr = '';
+    pendingAsk = text;
+    drawPanel();
+    const s = view(l, at.i);
+    const answered = at.picked !== null;
+    const question = 'A student watching a narrated video lesson was asked a multiple-choice check question and has a question ABOUT THAT CHECK QUESTION. ' +
+      (text ? `The student asks: "${text}". ` : 'The student does not understand the check question. ') +
+      (earlier.length ? 'This is a follow-up in the same conversation (see "Conversation so far" in the context): build on your earlier answers, resolve what "it", "that" or "why" refer to from them, and do not repeat what you already said unless asked. ' : '') +
+      'Answer the student directly, like a patient teacher: explain what the question is asking and how to work it out step by step. ' +
+      'The check question may use a different example than the slide; that is fine, never call it off-topic or tell the student not to mix things up, just help. ' +
+      (answered ? 'The student has already answered, so you may name the correct option and explain why. '
+        : 'The student has not answered yet: guide them to the method and do not reveal which option is correct unless they explicitly ask for the answer. ') +
+      'Max 120 words, plain text, no markdown, formulas written simply (e.g. n = m / M). Write in the same language as the lesson. ' +
+      'Return ONLY JSON, no other text: {"answer":"..."}';
+    const context = `Lesson: ${l.title}\nSlide: ${JSON.stringify({ title: s.title, bullets: s.bullets, formula: s.formula || '', narration: s.narration })}\n` +
+      `Check question: ${JSON.stringify({ q: c.q, options: c.options, correct: c.options[c.correct], why: c.why || '' })}\n` +
+      (answered ? `The student picked: ${JSON.stringify(c.options[at.picked])}\n` : '') +
+      (earlier.length ? `Conversation so far:\n${earlier.map(t => `Student: ${t.q || '(did not understand the question)'}\nTeacher: ${t.a}`).join('\n')}\n` : '') +
+      `Study material:\n${materialFor(data, (data.notes.sections || []).find(x => x.title === l.topic))}`.slice(0, 12000);
+    try {
+      const out = await askJson(question, context, obj => obj && typeof obj.answer === 'string' && obj.answer.trim() ? obj.answer.trim() : null, my);
+      if (!out || my !== reqToken) return;
+      panelBusy = false;
+      pendingAsk = '';
+      thread.turns.push({ q: text, a: out });
+      drawPanel();
+      const box = host && host.querySelector('.vl-ask-thread');
+      if (box) box.scrollTop = box.scrollHeight;
+    } catch (err) {
+      failPanel(my, err);
+    }
+  }
+
+  // The 'ask' panel's "Ask" button: about the question (answered here) or about the video (the slide is rewritten).
+  function askGo() {
+    const about = host && host.querySelector('input[name="vl-ask-about"]:checked');
+    const text = panelText('#vl-ask-text');
+    if (about && about.value === 'slide') {
+      const l = lesson();
+      if (checkpoint && l) saveCheck(l, checkpoint.i, 'lost');
+      hideCheckpoint();
+      panel = 'help';
+      rewriteSlide('', text);
+    } else {
+      answerCheckQuestion(text);
     }
   }
 
@@ -415,7 +686,9 @@ const VideoLesson = (() => {
         <button class="btn-icon" data-vl-del="${esc(l.id)}" aria-label="${esc(T('vlDelete'))}" title="${esc(T('vlDelete'))}">&#128465;</button>
       </div>`).join('');
     return `<div class="vl-wrap vl-setup">
-      <h3 class="vl-setup-title">&#127916; ${T('vlTitle')}</h3>
+      <div class="vl-setup-head"><h3 class="vl-setup-title">&#127916; ${T('vlTitle')}</h3>
+        <button class="btn-ghost" data-vl-act="hist" aria-expanded="${histOpen}">&#128337; ${T('vlHistBtn')}</button></div>
+      ${histOpen ? historyHtml() : ''}
       <p class="vl-setup-text">${T('vlIntro')}</p>
       ${cards ? `<div class="vl-cards">${cards}</div>` : ''}
       <div class="vl-new">
@@ -425,8 +698,13 @@ const VideoLesson = (() => {
           ${sections.map((s, i) => `<option value="${i}">${esc(s.title || T('vlSection', { n: i + 1 }))}</option>`).join('')}
         </select>
         <input type="text" class="editor-input" id="vl-focus" maxlength="200" placeholder="${esc(T('vlFocusHolder'))}" ${busy ? 'disabled' : ''}>
+        <span class="vl-label" id="vl-length-label">${T('vlLength')}</span>
+        <div class="vl-chips vl-length" role="radiogroup" aria-labelledby="vl-length-label">${LENGTHS.map(m => `<button class="vl-chip" role="radio" aria-checked="${lessonMinutes() === m}" data-vl-length="${m}" ${busy ? 'disabled' : ''}>${T('vlLengthMin', { n: m })}</button>`).join('')}</div>
+        <p class="vl-note">${T('vlLengthNote')}</p>
+        <span class="vl-label" id="vl-style-label">${T('vlStyle')}</span>
+        <div class="vl-chips vl-style" role="radiogroup" aria-labelledby="vl-style-label">${STYLES.map(k => `<button class="vl-chip" role="radio" aria-checked="${lessonStyle() === k}" data-vl-style="${k}" ${busy ? 'disabled' : ''}>${esc(T(k ? PERSP_LABEL[k] : 'vlStyleStandard'))}</button>`).join('')}</div>
         <div class="vl-new-actions">
-          <button class="btn-primary" data-vl-act="generate" ${busy ? 'disabled' : ''}>${busy ? T('vlWriting') : '&#10024; ' + T('vlGenerate')}</button>
+          <button class="btn-primary" data-vl-act="generate" ${busy ? 'disabled' : ''}>${busy ? (busyStep ? (busyStep.d === 0 ? T('vlPlanning') : T('vlWritingPart', { k: busyStep.d, n: busyStep.t - 1 })) : T('vlWriting')) : '&#10024; ' + T('vlGenerate')}</button>
           <button class="btn-ghost" data-vl-act="quick" ${busy ? 'disabled' : ''}>&#128214; ${T('vlQuick')}</button>
         </div>
       </div>
@@ -440,9 +718,11 @@ const VideoLesson = (() => {
     index = Math.min(index, l.slides.length - 1);
     const total = l.slides.reduce((s, x) => s + duration(x), 0);
     let acc = 0;
+    const many = l.slides.length > 24; // a long lesson: one mark per part, not per slide
     const marks = l.slides.map((s, i) => {
       const left = acc / total * 100;
       acc += duration(s);
+      if (many && i > 0 && !s.chapter) return '';
       return `<button class="vl-mark" style="left:${left.toFixed(2)}%" data-vl-go="${i}" aria-label="${esc(T('vlGoSlide', { n: i + 1, title: s.title }))}" title="${esc((i + 1) + '. ' + s.title)}"></button>`;
     }).join('');
     const versions = versionsOf(data.lessons || [], l);
@@ -463,11 +743,17 @@ const VideoLesson = (() => {
         <div class="vl-bar">
           <div class="vl-progress" data-vl-seek role="slider" aria-label="${esc(T('vlProgress'))}" aria-valuemin="1" aria-valuemax="${l.slides.length}" aria-valuenow="${index + 1}">
             <div class="vl-progress-fill" data-vl-fill></div>${marks}
+            <div class="vl-preview" data-vl-preview hidden aria-hidden="true">
+              <div class="vl-stage vl-preview-stage" data-vl-preview-stage></div>
+              <div class="vl-preview-cap" data-vl-preview-cap></div>
+              <div class="vl-preview-time" data-vl-preview-time></div>
+            </div>
           </div>
           <div class="vl-controls">
             <button class="vl-btn" data-vl-act="prev" aria-label="${esc(T('vlPrev'))}" title="${esc(T('vlPrev'))} (←)">&#9198;</button>
             <button class="vl-btn vl-btn-main" data-vl-act="toggle" aria-label="${esc(T('vlPlay'))}" title="${esc(T('vlPlay'))} (Space)">&#9654;</button>
             <button class="vl-btn" data-vl-act="next" aria-label="${esc(T('vlNext'))}" title="${esc(T('vlNext'))} (→)">&#9197;</button>
+            <span class="vl-time" data-vl-time></span>
             <span class="vl-count" data-vl-count></span>
             <span class="vl-voice-status" data-vl-voicestatus role="status"></span>
             <span class="vl-spacer"></span>
@@ -495,7 +781,7 @@ const VideoLesson = (() => {
     </div>`;
     showSlide(0);
     syncControls();
-    drawPanel();
+    drawPanel();  loadPictures(l);
   }
 
   // ----- Panels over the player, voice notice, revised-slide bar -----
@@ -504,11 +790,20 @@ const VideoLesson = (() => {
     return Object.keys(map).map(k => `<button class="vl-chip" ${attr}="${k}">${esc(i18n.t(labels[k]))}</button>`).join('');
   }
 
+  // The questions and answers so far about the open check question (plus the one being asked).
+  function askThreadHtml() {
+    const T = i18n.t;
+    const turns = askThread && checkpoint && askThread.i === checkpoint.i ? askThread.turns : [];
+    const rows = turns.map(t => `<p class="vl-ask-q">${esc(t.q || T('vlAskNoText'))}</p><p class="vl-ask-answer">${esc(t.a)}</p>`);
+    if (panelBusy && panel === 'ask') rows.push(`<p class="vl-ask-q">${esc(pendingAsk || T('vlAskNoText'))}</p>`);
+    return rows.length ? `<div class="vl-ask-thread" role="log" aria-live="polite">${rows.join('')}</div>` : '';
+  }
+
   function panelHtml() {
     const T = i18n.t;
     const l = lesson();
     if (panelBusy) {
-      return `<div class="vl-panel-busy" role="status"><span class="vl-spin" aria-hidden="true"></span><span>${T(panel === 'version' ? 'vlPerMaking' : 'vlFixing')}</span>
+      return (panel === 'ask' ? askThreadHtml() : '') + `<div class="vl-panel-busy" role="status"><span class="vl-spin" aria-hidden="true"></span><span>${T(panel === 'version' ? 'vlPerMaking' : panel === 'ask' ? 'vlAskThinking' : 'vlFixing')}</span>
         <button class="btn-ghost" data-vl-act="panel-cancel">${T('vlCancel')}</button></div>`;
     }
     if (panelErr) {
@@ -535,6 +830,24 @@ const VideoLesson = (() => {
         <input id="vl-speed" class="vl-speed" type="range" min="0.75" max="1.25" step="0.05" value="${Math.min(1.25, Math.max(0.75, rate))}" data-vl-speed>
         <div class="vl-panel-actions"><button class="btn-primary" data-vl-act="voice-test">&#128266; ${T('vlVoiceTest')}</button><button class="btn-ghost" data-vl-act="panel-close">${T('vlClose')}</button></div>`;
     }
+    if (panel === 'ask') {
+      const thread = askThreadHtml();
+      if (thread) {
+        return `<h4 class="vl-panel-title" tabindex="-1">&#128172; ${T('vlAskAnswerTitle')}</h4>
+        ${thread}
+        <label class="vl-label" for="vl-ask-text">${T('vlAskFollow')}</label>
+        <textarea id="vl-ask-text" class="editor-input" rows="2" maxlength="300" placeholder="${esc(T('vlAskFollowHolder'))}"></textarea>
+        <div class="vl-panel-actions"><button class="btn-primary" data-vl-act="ask-go">${T('vlAskGo')}</button><button class="btn-ghost" data-vl-act="ask-new">${T('vlAskMore')}</button><button class="btn-ghost" data-vl-act="panel-close">${T('vlClose')}</button></div>`;
+      }
+      return `<h4 class="vl-panel-title" tabindex="-1">&#128172; ${T('vlAskTitle')}</h4>
+        <div class="vl-ask-about" role="radiogroup" aria-label="${esc(T('vlAskAbout'))}">
+          <label class="vl-check"><input type="radio" name="vl-ask-about" value="question" checked> ${T('vlAskAboutQuestion')}</label>
+          <label class="vl-check"><input type="radio" name="vl-ask-about" value="slide"> ${T('vlAskAboutSlide')}</label>
+        </div>
+        <label class="vl-label" for="vl-ask-text">${T('vlFixText')}</label>
+        <textarea id="vl-ask-text" class="editor-input" rows="2" maxlength="300" placeholder="${esc(T('vlAskHolder'))}"></textarea>
+        <div class="vl-panel-actions"><button class="btn-primary" data-vl-act="ask-go">${T('vlAskGo')}</button><button class="btn-ghost" data-vl-act="panel-close">${T('vlClose')}</button></div>`;
+    }
     if (panel === 'version') {
       return `<h4 class="vl-panel-title" tabindex="-1">&#128257; ${T('vlAnother')}</h4>
         <div class="vl-chips">${chips(PERSP_PROMPT, PERSP_LABEL, 'data-vl-persp')}</div>
@@ -555,7 +868,7 @@ const VideoLesson = (() => {
     el.hidden = !panel;
     el.innerHTML = panel ? panelHtml() : '';
     el.setAttribute('role', 'dialog');
-    el.setAttribute('aria-label', i18n.t(panel === 'version' ? 'vlAnother' : panel === 'voice' ? 'vlVoiceBtn' : 'vlHelpTitle'));
+    el.setAttribute('aria-label', i18n.t(panel === 'version' ? 'vlAnother' : panel === 'voice' ? 'vlVoiceBtn' : panel === 'ask' ? 'vlAskTitle' : 'vlHelpTitle'));
     const focus = el.querySelector('.vl-panel-title, .vl-panel-error, .vl-panel-busy button');
     if (panel && focus) focus.focus({ preventScroll: true });
   }
@@ -567,6 +880,7 @@ const VideoLesson = (() => {
     panel = kind;
     panelBusy = false;
     panelErr = '';
+    pendingAsk = '';
     drawPanel();
   }
 
@@ -576,6 +890,7 @@ const VideoLesson = (() => {
     panel = null;
     panelBusy = false;
     panelErr = '';
+    pendingAsk = '';
     drawPanel();
     const p = host && host.querySelector('[data-vl-player]');
     if (p) p.focus({ preventScroll: true });
@@ -632,7 +947,10 @@ const VideoLesson = (() => {
 
   function openCheckpoint(i) {
     pause();
+    startAt = 0; heardFrac = 1; // the narration is over: the bar stays at the end of the slide
+    drawProgress();
     checkpoint = { i, picked: null };
+    askThread = null; // a new question card starts a new conversation
     drawCheckpoint();
   }
 
@@ -658,6 +976,7 @@ const VideoLesson = (() => {
     if (!checkpoint || !l) return;
     const i = checkpoint.i;
     if (checkpoint.picked === null) saveCheck(l, i, 'skipped');
+    if (panel === 'ask') closePanel();
     hideCheckpoint();
     if (i >= l.slides.length - 1) { ended = true; elapsed = duration(l.slides[i]) * 1000; syncControls(); drawProgress(); return; }
     go(i + 1);
@@ -677,9 +996,13 @@ const VideoLesson = (() => {
     rewriteSlide('simple', '');
   }
 
+  // "I have a question": the student says whether it is about the check question or the video.
+  // The question card stays open so they can still answer it after reading the reply.
   function askAboutSlide() {
-    hideCheckpoint();
-    openPanel('help');
+    if (panel === 'ask') { closePanel(); return; }
+    openPanel('ask');
+    const t = host && host.querySelector('#vl-ask-text');
+    if (t) t.focus({ preventScroll: true });
   }
 
   // ----- Weak spots: slides answered wrong or marked "lost" become practice -----
@@ -808,7 +1131,8 @@ const VideoLesson = (() => {
     } else if (s.diagram && s.diagram.kind === 'map') {
       diagram = branchSvg(data, s.diagram.label);
     }
-    const kind = i === 0 ? ' vl-cover' : diagram ? ' vl-has-diagram' : '';
+    const pic = diagram ? '' : figureHtml(s, i);
+    const kind = i === 0 && !pic ? ' vl-cover' : diagram || pic ? ' vl-has-diagram' : '';
     return `<div class="vl-slide-inner${kind}">
       <span class="vl-slide-num">${i + 1} / ${n}</span>
       <div class="vl-text">
@@ -816,8 +1140,106 @@ const VideoLesson = (() => {
         ${s.bullets.length ? `<ul class="vl-bullets">${s.bullets.map((b, k) => `<li style="--d:${k}">${esc(b)}</li>`).join('')}</ul>` : ''}
         ${s.formula ? `<div class="vl-formula">${esc('$$' + s.formula + '$$')}</div>` : ''}
       </div>
-      ${diagram ? `<div class="vl-diagram">${diagram}</div>` : ''}
+      ${diagram ? `<div class="vl-diagram">${diagram}</div>` : pic}
     </div>`;
+  }
+
+  // ----- Real pictures (Wikipedia / Wikimedia Commons) -----
+
+  // The slide's picture, a placeholder while it is being looked up, or nothing.
+  function figureHtml(s, i) {
+    if (!s.image || (s.img && s.img.none)) return '';
+    if (!s.img || s.img.v !== PIC_V) return `<div class="vl-diagram"><figure class="vl-figure pending" data-vl-fig="${i}" aria-hidden="true"></figure></div>`;
+    const credit = s.img.credit || 'Wikimedia Commons';
+    return `<div class="vl-diagram"><figure class="vl-figure" data-vl-fig="${i}">
+      <button class="vl-fig-hide" data-vl-act="hide-pic" aria-label="${esc(i18n.t('vlPicHide'))}" title="${esc(i18n.t('vlPicHide'))}">&#10005;</button>
+      <img src="${esc(s.img.src)}" alt="${esc(s.image.alt || s.title)}" referrerpolicy="no-referrer" loading="lazy">
+      <figcaption>${s.img.page ? `<a href="${esc(s.img.page)}" target="_blank" rel="noopener noreferrer">${esc(credit)}</a>` : esc(credit)}</figcaption>
+    </figure></div>`;
+  }
+
+  const PIC_V = 2; // pictures found by the current, stricter lookup; older ones are looked up again
+  const COMMONS = 'https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*&prop=imageinfo&iiprop=url|mime|size|extmetadata&iiurlwidth=960&iiextmetadatafilter=Artist|LicenseShortName';
+  const textOf = html => { try { return (new DOMParser().parseFromString(String(html || ''), 'text/html').body.textContent || '').replace(/\s+/g, ' ').trim(); } catch (e) { return ''; } };
+  async function getJson(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  }
+  // The first usable picture among Commons API pages (in search order).
+  function firstPicture(json) {
+    const pages = Object.values((json && json.query && json.query.pages) || {}).sort((a, b) => (a.index || 0) - (b.index || 0));
+    for (const pg of pages) {
+      const ii = pg.imageinfo && pg.imageinfo[0];
+      if (!ii || !/^image\/(jpeg|png|svg\+xml|webp|gif)$/.test(ii.mime || '') || (ii.width && ii.width < 180)) continue;
+      const src = ii.thumburl || ii.url;
+      if (!/^https:\/\/upload\.wikimedia\.org\//.test(src || '')) continue;
+      const meta = ii.extmetadata || {};
+      const who = textOf(meta.Artist && meta.Artist.value).slice(0, 80);
+      const lic = textOf(meta.LicenseShortName && meta.LicenseShortName.value).slice(0, 40);
+      return { src, page: ii.descriptionurl || '', credit: [who, lic].filter(Boolean).join(' · ') || 'Wikimedia Commons' };
+    }
+    return null;
+  }
+  // Look up one picture: the Wikipedia article's main picture, else a Commons search.
+  // Words of a title that a matching picture's file name should share (accents removed, short and filler words dropped).
+  const fold = t => String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/ı/g, 'i');
+  const FILLER = new Set(['the', 'and', 'for', 'with', 'from', 'unit', 'list', 'type', 'types']);
+  function sharesName(title, file) {
+    const f = fold(file).replace(/[^a-z0-9]+/g, ' ');
+    const words = fold(title).replace(/\(.*?\)/g, ' ').split(/[^a-z0-9]+/).filter(w => w.length >= 3 && !FILLER.has(w));
+    return words.some(w => f.includes(w.length > 6 ? w.slice(0, 6) : w));
+  }
+
+  // Look up one picture: the main picture of the English Wikipedia article about exactly this thing,
+  // kept only when the file is plainly about that article (its name shares the article's words).
+  // No free-text search: it returned loosely related pictures that did not fit the slides.
+  async function findPicture(req) {
+    if (!req.wiki) return null;
+    const j = await getJson('https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&redirects=1&prop=pageimages|pageprops&piprop=name&ppprop=disambiguation&titles=' + encodeURIComponent(req.wiki));
+    const pg = Object.values((j.query && j.query.pages) || {})[0];
+    if (!pg || pg.missing !== undefined || (pg.pageprops && pg.pageprops.disambiguation !== undefined) || !pg.pageimage) return null;
+    if (!sharesName(pg.title || req.wiki, pg.pageimage)) return null;
+    const hit = firstPicture(await getJson(COMMONS + '&titles=' + encodeURIComponent('File:' + pg.pageimage)));
+    return hit ? { ...hit, v: PIC_V } : null;
+  }
+
+
+  // Find the pictures of a lesson's slides one at a time, keep them with the lesson, and show each as it arrives.
+  const picturing = new Set();
+  async function loadPictures(l) {
+    if (!l || picturing.has(l) || typeof fetch === 'undefined') return;
+    picturing.add(l);
+    try {
+      const order = l.slides.map((_, k) => k).sort((a, b) => Math.abs(a - index) - Math.abs(b - index)); // the slide on screen first
+      for (const k of order) {
+        const sl = l.slides[k];
+        if (!sl || !sl.image || sl.diagram || (sl.img && (sl.img.none || sl.img.v === PIC_V))) continue;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        let hit = null;
+        try { hit = await findPicture(sl.image); } catch (e) { continue; } // network trouble: try again next time
+        sl.img = hit || { none: true, v: PIC_V };
+        App.persistActiveDeck();
+        if (lesson() === l) refreshFigure(l, k);
+      }
+    } finally {
+      picturing.delete(l);
+    }
+  }
+
+  // Swap the placeholder of slide k (if it is on screen) for its picture.
+  function refreshFigure(l, k) {
+    const fig = host && host.querySelector(`.vl-stage [data-vl-slide="${k}"] [data-vl-fig="${k}"]`);
+    if (!fig) return;
+    const slideEl = fig.closest('[data-vl-slide]');
+    const inner = slideEl && slideEl.querySelector('.vl-slide-inner');
+    if (!inner) return;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = slideHtml(App.getStudyData(), view(l, k), k, l.slides.length);
+    const fresh = tmp.firstElementChild;
+    const oldDiagram = fig.closest('.vl-diagram');
+    const newDiagram = fresh.querySelector('.vl-diagram');
+    if (newDiagram) oldDiagram.replaceWith(newDiagram); else { oldDiagram.remove(); inner.className = fresh.className; }
   }
 
   // A mind-map branch as a small radial diagram.
@@ -854,6 +1276,7 @@ const VideoLesson = (() => {
     if (!l || !stage) return;
     const s = view(l, index);
     heardFrac = null;
+    startAt = 0;
     const el = document.createElement('div');
     el.className = 'vl-slide' + (dir > 0 ? ' from-right' : dir < 0 ? ' from-left' : '');
     el.dataset.vlSlide = String(index);
@@ -894,29 +1317,113 @@ const VideoLesson = (() => {
     if (p) p.classList.toggle('playing', playing);
   }
 
+  // How far into the current slide we are (0..1). The voice's real position when it reports one
+  // (it speaks slower or faster than the estimate), otherwise the estimate. While the first clip
+  // downloads nothing has been said yet, so it holds where the narration starts.
+  function slideFrac() {
+    const l = lesson();
+    if (!l) return 0;
+    if (ended) return 1;
+    const rest = 1 - startAt;
+    if (heardFrac !== null) return Math.max(startAt, heardFrac); // the voice reports its place in the whole narration
+    if (voiceWait) return startAt;
+    const spent = (elapsed + (playing ? performance.now() - slideStart : 0)) / 1000;
+    return startAt + Math.min(spent / duration(l.slides[index]), rest * 0.97);
+  }
+
+  // Seconds as m:ss.
+  function clock(secs) {
+    const t = Math.max(0, Math.round(secs));
+    return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0');
+  }
+
   function drawProgress() {
     const l = lesson();
     const fill = host && host.querySelector('[data-vl-fill]');
     if (!l || !fill) return;
     const total = l.slides.reduce((s, x) => s + duration(x), 0);
     const before = l.slides.slice(0, index).reduce((s, x) => s + duration(x), 0);
-    const spent = (elapsed + (playing ? performance.now() - slideStart : 0)) / 1000;
-    // The voice's real position when it reports one (it speaks slower or faster than the estimate); otherwise the estimate.
     const heard = playing && ttsOk() ? TTS.progress() : null;
     if (heard !== null) heardFrac = heard;
-    // While the first clip downloads nothing has been said yet: hold at the start instead of racing ahead.
-    const within = ended ? duration(l.slides[index]) : heardFrac !== null ? heardFrac * duration(l.slides[index]) : voiceWait ? 0 : Math.min(spent, duration(l.slides[index]) * 0.97);
-    fill.style.width = ((before + within) / total * 100).toFixed(2) + '%';
+    const frac = slideFrac();
+    const at = before + frac * duration(l.slides[index]);
+    fill.style.width = (at / total * 100).toFixed(2) + '%';
+    const time = host.querySelector('[data-vl-time]');
+    if (time) time.textContent = `${clock(at)} / ${clock(total)}`;
+    const seek = host.querySelector('[data-vl-seek]');
+    if (seek) seek.setAttribute('aria-valuetext', `${clock(at)} / ${clock(total)}`);
     // Captions follow the narration, one sentence group at a time.
-    const frac = ended ? 1 : heardFrac !== null ? heardFrac : within / duration(l.slides[index]);
-    // (frac is 0 while waiting for the voice, so the first caption stays up.)
-    let i = 0;
-    while (i < capChunks.length - 1 && capChunks[i].end < frac) i++;
+    const i = chunkAt(capChunks, frac);
     if (i !== capShown) {
       capShown = i;
       const cap = host.querySelector('[data-vl-caption]');
       if (cap) cap.textContent = capChunks[i] ? capChunks[i].text : '';
     }
+  }
+
+  // Which caption piece is on screen at `frac` of the slide.
+  function chunkAt(chunks, frac) {
+    let i = 0;
+    while (i < chunks.length - 1 && chunks[i].end <= frac) i++;
+    return i;
+  }
+
+  // Where the caption piece that is on screen at `frac` begins (narration restarts at a sentence, not mid-word).
+  function chunkStart(frac) {
+    const i = chunkAt(capChunks, frac);
+    return i > 0 ? capChunks[i - 1].end : 0;
+  }
+
+  // The slide and the point within it (0..1) at `f` of the whole lesson.
+  function locate(l, f) {
+    const total = l.slides.reduce((s, x) => s + duration(x), 0);
+    const t = Math.max(0, Math.min(1, f)) * total;
+    let acc = 0;
+    for (let i = 0; i < l.slides.length; i++) {
+      const d = duration(l.slides[i]);
+      if (t < acc + d || i === l.slides.length - 1) return { i, w: Math.max(0, Math.min(0.999, (t - acc) / d)), t };
+      acc += d;
+    }
+    return { i: 0, w: 0, t: 0 };
+  }
+
+  // Jump to `f` of the whole lesson: that slide, from the start of the sentence being said there.
+  function seekTo(f) {
+    const l = lesson();
+    if (!l) return;
+    const { i, w } = locate(l, f);
+    go(i, w);
+  }
+
+  // The preview over the progress bar: the slide, its caption and the time at the pointer.
+  let previewFor = -1;
+  function showPreview(clientX) {
+    const l = lesson(), data = App.getStudyData();
+    const bar = host && host.querySelector('[data-vl-seek]');
+    const box = host && host.querySelector('[data-vl-preview]');
+    if (!l || !bar || !box) return;
+    const r = bar.getBoundingClientRect();
+    const f = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
+    const { i, w, t } = locate(l, f);
+    if (previewFor !== i || box.hidden) {
+      previewFor = i;
+      const s = view(l, i);
+      box.querySelector('[data-vl-preview-stage]').innerHTML = `<div class="vl-slide in">${slideHtml(data, s, i, l.slides.length)}</div>`;
+    }
+    const chunks = captionChunks(view(l, i).narration);
+    const c = chunks[chunkAt(chunks, w)];
+    box.querySelector('[data-vl-preview-cap]').textContent = c ? c.text : '';
+    let ch = '';
+    for (let j = i; j >= 0; j--) if (l.slides[j].chapter) { ch = l.slides[j].chapter; break; }
+    box.querySelector('[data-vl-preview-time]').textContent = `${clock(t)} · ${ch ? ch + ' › ' : ''}${i + 1}. ${view(l, i).title}`;
+    box.hidden = false;
+    const half = box.offsetWidth / 2;
+    box.style.left = Math.max(half, Math.min(r.width - half, f * r.width)) + 'px';
+  }
+
+  function hidePreview() {
+    const box = host && host.querySelector('[data-vl-preview]');
+    if (box) box.hidden = true;
   }
 
   // Narration split into caption-sized pieces with their share of the time.
@@ -956,6 +1463,8 @@ const VideoLesson = (() => {
     elapsed = 0;
     heardFrac = null;
     const s = view(l, index);
+    // From a seek or a resume the voice starts at that point of the WHOLE narration (TTS `from`): the
+    // natural voice then reuses the clip it already has instead of asking the voice service again.
     const done = () => {
       if (my !== token || !playing) return;
       // A slide with a question stops here until the student answers.
@@ -980,7 +1489,7 @@ const VideoLesson = (() => {
         if (cancelled) { playing = false; syncControls(); return; }
         done();
       }, {
-        rate, lang: lessonLang(l), natural: true,
+        rate, lang: lessonLang(l), natural: true, from: startAt,
         onNoVoice: lang => { playing = false; noVoice = lang; syncControls(); drawNotice(); },
         // The voice service is busy: count down to the next try instead of switching voices in the middle of the lesson.
         onWait: secs => { if (my === token) setVoiceBusy(true, secs); },
@@ -1003,7 +1512,7 @@ const VideoLesson = (() => {
       });
     } else {
       // No speech: advance on the estimated reading time.
-      timer = setTimeout(done, duration(s) * 1000);
+      timer = setTimeout(done, duration(s) * (1 - startAt) * 1000);
     }
   }
 
@@ -1026,11 +1535,21 @@ const VideoLesson = (() => {
     elapsed += performance.now() - slideStart;
     playing = false;
     if (ttsOk()) TTS.stop();
+    resumePoint();
     syncControls();
     drawProgress();
   }
 
-  function go(i) {
+  // Playback picks up at the start of the sentence that was being said.
+  function resumePoint() {
+    if (ended) return;
+    startAt = chunkStart(slideFrac());
+    heardFrac = null;
+    elapsed = 0;
+  }
+
+  // `at` (0..1): where in the slide to start; it is rounded back to the start of that sentence.
+  function go(i, at) {
     const l = lesson();
     if (!l) return;
     hideCheckpoint();
@@ -1039,9 +1558,18 @@ const VideoLesson = (() => {
     token++;
     clearTimeout(timer);
     if (playing && ttsOk()) TTS.stop();
-    index = to;
-    showOrig = false;
-    showSlide(dir);
+    if (to !== index || !at) {
+      index = to;
+      showOrig = false;
+      showSlide(dir);
+    } else {
+      ended = false; // a seek within the slide on screen: no new slide transition
+    }
+    startAt = at ? chunkStart(at) : 0;
+    heardFrac = null;
+    elapsed = 0;
+    slideStart = performance.now();
+    drawProgress();
     if (playing) speakCurrent();
   }
 
@@ -1121,6 +1649,31 @@ const VideoLesson = (() => {
   }
 
   function init() {
+    // Progress bar: hover (or hold and drag) shows the slide at that point, release jumps there.
+    const barX = e => { const bar = host && host.querySelector('[data-vl-seek]'); if (!bar) return 0; const r = bar.getBoundingClientRect(); return (e.clientX - r.left) / r.width; };
+    document.addEventListener('pointerdown', e => {
+      const bar = host && e.target.closest && e.target.closest('[data-vl-seek]');
+      if (!bar || !host.contains(bar) || e.target.closest('[data-vl-go]') || e.button > 0) return;
+      e.preventDefault();
+      scrub = { id: e.pointerId };
+      try { bar.setPointerCapture(e.pointerId); } catch (err) {}
+      showPreview(e.clientX);
+    });
+    document.addEventListener('pointermove', e => {
+      if (!host) return;
+      const bar = host.querySelector('[data-vl-seek]');
+      if (!bar) return;
+      if (scrub ? scrub.id === e.pointerId : e.pointerType === 'mouse' && bar.contains(e.target)) showPreview(e.clientX);
+      else hidePreview();
+    });
+    const endScrub = (e, apply) => {
+      if (!scrub || scrub.id !== e.pointerId) return;
+      scrub = null;
+      hidePreview();
+      if (apply) seekTo(barX(e));
+    };
+    document.addEventListener('pointerup', e => endScrub(e, true));
+    document.addEventListener('pointercancel', e => endScrub(e, false));
     document.addEventListener('click', e => {
       if (!host || !host.contains(e.target)) return;
       const open = e.target.closest('[data-vl-open]');
@@ -1139,21 +1692,18 @@ const VideoLesson = (() => {
       if (opt) { pickOption(+opt.dataset.vlOpt); return; }
       const fix = e.target.closest('[data-vl-fix]');
       if (fix) { rewriteSlide(fix.dataset.vlFix, panelText('#vl-fix-text')); return; }
+      const len = e.target.closest('[data-vl-length]');
+      if (len) { setLessonMinutes(+len.dataset.vlLength); host.querySelectorAll('[data-vl-length]').forEach(b => b.setAttribute('aria-checked', String(b === len))); return; }
+      const hp = e.target.closest('[data-vl-hist-play]');
+      if (hp) { playFromHistory(hp.dataset.vlHistPlay); return; }
+      const hd = e.target.closest('[data-vl-hist-del]');
+      if (hd) { if (confirm(i18n.t('vlHistDeleteConfirm'))) deleteFromHistory(hd.dataset.vlHistDel); return; }
+      const sty = e.target.closest('[data-vl-style]');
+      if (sty) { setLessonStyle(sty.dataset.vlStyle); host.querySelectorAll('[data-vl-style]').forEach(b => b.setAttribute('aria-checked', String(b === sty))); return; }
       const persp = e.target.closest('[data-vl-persp]');
       if (persp) { makeVersion(persp.dataset.vlPersp, panelText('#vl-persp-text')); return; }
       const goBtn = e.target.closest('[data-vl-go]');
       if (goBtn) { go(+goBtn.dataset.vlGo); return; }
-      const seek = e.target.closest('[data-vl-seek]');
-      if (seek) {
-        const l = lesson();
-        const r = seek.getBoundingClientRect();
-        const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-        const total = l.slides.reduce((s, x) => s + duration(x), 0);
-        let acc = 0, i = 0;
-        for (; i < l.slides.length - 1; i++) { acc += duration(l.slides[i]); if (acc / total > f) break; }
-        go(i);
-        return;
-      }
       const btn = e.target.closest('[data-vl-act]');
       if (!btn) return;
       const act = btn.dataset.vlAct;
@@ -1162,7 +1712,7 @@ const VideoLesson = (() => {
       else if (act === 'prev') go(index - 1);
       else if (act === 'rate') {
         setRate(RATES.find(r => r > rate + 0.001) || RATES[0]);
-        if (playing) { if (ttsOk()) { token++; TTS.stop(); } speakCurrent(); }
+        if (playing) { if (ttsOk()) { token++; TTS.stop(); } resumePoint(); speakCurrent(); }
       }
       else if (act === 'cc') setCaptions(!captions);
       else if (act === 'full') toggleFull();
@@ -1171,7 +1721,15 @@ const VideoLesson = (() => {
       else if (act === 'version') openPanel('version');
       else if (act === 'voice') openPanel('voice');
       else if (act === 'panel-close' || act === 'panel-cancel') closePanel();
-      else if (act === 'panel-retry') { if (lastReq && lastReq.kind === 'version') makeVersion(lastReq.choice, lastReq.text); else if (lastReq) rewriteSlide(lastReq.choice, lastReq.text); }
+      else if (act === 'panel-retry') { if (lastReq && lastReq.kind === 'version') makeVersion(lastReq.choice, lastReq.text); else if (lastReq && lastReq.kind === 'ask') answerCheckQuestion(lastReq.text); else if (lastReq) rewriteSlide(lastReq.choice, lastReq.text); }
+      else if (act === 'ask-go') askGo();
+      else if (act === 'hist') { histOpen = !histOpen; refresh(); if (histOpen) loadHistory(); }
+      else if (act === 'hist-close') { histOpen = false; refresh(); }
+      else if (act === 'hide-pic') {
+        const l = lesson(), k = +btn.closest('[data-vl-fig]').dataset.vlFig;
+        if (l && l.slides[k]) { l.slides[k].img = { none: true, v: PIC_V }; App.persistActiveDeck(); refreshFigure(l, k); }
+      }
+      else if (act === 'ask-new') { askThread = null; drawPanel(); }
       else if (act === 'fix-go') rewriteSlide('', panelText('#vl-fix-text'));
       else if (act === 'check-next' || act === 'check-skip') continueAfterCheck();
       else if (act === 'check-again') explainAgain();
@@ -1275,6 +1833,8 @@ const VideoLesson = (() => {
     panel = null;
     panelBusy = false;
     panelErr = '';
+    askThread = null;
+    pendingAsk = '';
     noVoice = '';
     silent = false; // "continue silently" applies to the lesson the student chose it in
     showOrig = false;
